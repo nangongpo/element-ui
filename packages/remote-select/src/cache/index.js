@@ -2,7 +2,6 @@
 
 import { CacheStore } from './cache-store';
 import { expired } from './cache-utils';
-import { clearAll } from './cache-storage';
 
 export class RemoteSelectCache {
   constructor() {
@@ -13,21 +12,37 @@ export class RemoteSelectCache {
     return String(namespace);
   }
 
-  /** Get or restore a cache namespace synchronously. */
+  /** Get or create a cache namespace synchronously. */
   store(namespace) {
     const key = this.namespaceKey(namespace);
-    if (!this.stores.has(key)) this.stores.set(key, new CacheStore(key));
+    if (!this.stores.has(key)) this.stores.set(key, new CacheStore());
     return this.stores.get(key);
+  }
+
+  /** Release a namespace if expiry or invalidation removed its last entry. */
+  withStore(namespace, operation) {
+    const store = this.store(namespace);
+    const result = operation(store);
+    this.releaseEmpty(namespace);
+    return result;
+  }
+
+  releaseEmpty(namespace) {
+    const key = this.namespaceKey(namespace);
+    const current = this.stores.get(key);
+    if (!current) return;
+    const { listeners, queries, options } = current.store;
+    if (!listeners.size && !queries.size && !options.size) this.stores.delete(key);
   }
 
   /** Read a query without touching LRU. */
   peek(namespace, query, ttl) {
-    return this.store(namespace).get(query, ttl, false);
+    return this.withStore(namespace, store => store.get(query, ttl, false));
   }
 
   /** Read a query and touch its LRU position. */
   get(namespace, query, ttl) {
-    return this.store(namespace).get(query, ttl, true);
+    return this.withStore(namespace, store => store.get(query, ttl, true));
   }
 
   /** Store a successful query result synchronously. */
@@ -37,43 +52,43 @@ export class RemoteSelectCache {
 
   /** Store a resolved option synchronously. */
   setOption(namespace, option, valueKey, size) {
-    this.store(namespace).setOption(option, valueKey, size);
+    this.setOptions(namespace, [option], valueKey, size);
+  }
+
+  setOptions(namespace, options, valueKey, size) {
+    this.withStore(namespace, store => store.setOptions(options, valueKey, size));
   }
 
   /** Read a resolved option synchronously. */
   getOption(namespace, value, valueKey) {
-    return this.store(namespace).option(value, valueKey);
+    const store = this.stores.get(this.namespaceKey(namespace));
+    return store && store.option(value, valueKey);
   }
 
   /** Update already indexed local options synchronously. */
   updateOptions(namespace, options, valueKey) {
-    this.store(namespace).updateOptions(options, valueKey);
+    this.withStore(namespace, store => store.updateOptions(options, valueKey));
   }
 
   /** Rebuild indexes synchronously after valueKey changes. */
   reindex(namespace, valueKey) {
-    this.store(namespace).reindex(valueKey);
+    this.withStore(namespace, store => store.reindex(valueKey));
   }
 
   /** Subscribe to isolated cache changes. */
-  subscribe(namespace, listener) {
+  subscribe(namespace, listener, onInvalidate) {
     const key = this.namespaceKey(namespace);
     const cacheStore = this.store(key);
-    const unsubscribe = cacheStore.subscribe(listener);
+    const unsubscribe = cacheStore.subscribe(listener, onInvalidate);
     return () => {
       unsubscribe();
-      if (
-        !cacheStore.store.listeners.size &&
-        !cacheStore.store.queries.size
-      ) {
-        this.stores.delete(key);
-      }
+      this.releaseEmpty(key);
     };
   }
 
   /** Enforce both independent cache capacities synchronously. */
   enforce(namespace, size, optionSize) {
-    this.store(namespace).resize(size, optionSize);
+    this.withStore(namespace, store => store.resize(size, optionSize));
   }
 
   /** Clear one namespace, or all namespaces when omitted. */
@@ -81,9 +96,8 @@ export class RemoteSelectCache {
     if (namespace === undefined) {
       this.stores.forEach((cacheStore, key) => {
         cacheStore.clear();
-        if (!cacheStore.store.listeners.size) this.stores.delete(key);
+        this.releaseEmpty(key);
       });
-      clearAll();
       return;
     }
 
@@ -91,23 +105,22 @@ export class RemoteSelectCache {
     const cacheStore = this.stores.get(key);
     if (!cacheStore) return;
     cacheStore.clear();
-    if (!cacheStore.store.listeners.size) this.stores.delete(key);
+    this.releaseEmpty(key);
   }
 
   /** Invalidate one query entry synchronously. */
   invalidate(namespace, query) {
-    return this.store(namespace).invalidate(query);
+    return this.withStore(namespace, store => store.invalidate(query));
   }
 
   /** Invalidate one resolved option synchronously. */
   invalidateOption(namespace, value, valueKey) {
-    return this.store(namespace).invalidateOption(value, valueKey);
+    return this.withStore(namespace, store => store.invalidateOption(value, valueKey));
   }
 
   /** Return cache statistics after removing expired queries. */
   stats(namespace, ttl) {
-    const cacheStore = this.store(namespace);
-    this.cleanup(namespace, ttl);
+    const cacheStore = this.cleanup(namespace, ttl);
     let resolvedSize = 0;
     cacheStore.store.options.forEach(entry => {
       if (entry.standalone) resolvedSize++;
@@ -121,8 +134,7 @@ export class RemoteSelectCache {
 
   /** List cached queries without touching their LRU order. */
   list(namespace, ttl) {
-    const cacheStore = this.store(namespace);
-    this.cleanup(namespace, ttl);
+    const cacheStore = this.cleanup(namespace, ttl);
     return Array.from(cacheStore.store.queries.keys()).map(query => ({
       query,
       options: cacheStore.get(query, ttl, false) || []
@@ -134,6 +146,8 @@ export class RemoteSelectCache {
     Array.from(cacheStore.store.queries.entries()).forEach(([query, entry]) => {
       if (expired(entry, ttl)) cacheStore.invalidate(query);
     });
+    this.releaseEmpty(namespace);
+    return cacheStore;
   }
 }
 

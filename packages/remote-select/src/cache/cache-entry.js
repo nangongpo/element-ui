@@ -16,16 +16,15 @@ export function clone(value) {
 export function queryEntry(options) {
   return {
     value: options.map(clone),
-    optionKeys: [],
     createdAt: Date.now()
   };
 }
 
-export function optionEntry(option, standaloneUsedAt) {
+export function optionEntry(option) {
   return {
-    option: clone(option),
+    option,
     queryKeys: new Set(),
-    standalone: standaloneUsedAt > 0,
-    standaloneUsedAt: standaloneUsedAt || 0
+    standalone: false,
+    standaloneUsedAt: 0
   };
 }

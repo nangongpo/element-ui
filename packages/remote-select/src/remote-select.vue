@@ -9,6 +9,9 @@
       :remote="remote"
       :filterable="filterable"
       :loading="loading"
+      :display-options="selectedOptions"
+      :scope-key="cacheKey"
+      :searched="searched || error"
       :remote-method="handleRemoteMethod"
       :no-data-text="error ? errorText : noDataText"
       v-on="forwardedListeners"
@@ -21,7 +24,7 @@
         :disabled="option.disabled">
         <slot name="option" :option="option"></slot>
       </el-option>
-      <template slot="empty" v-if="error || $slots.empty">
+      <template slot="empty" v-if="!loading && (error || $slots.empty)">
         <div v-if="error" class="el-remote-select__error">
           <i class="el-icon-warning-outline"></i>
           <span>{{ errorText }}</span>
@@ -39,7 +42,8 @@
 </template>
 
 <script>
-import Select from 'element-ui/packages/select';
+import Select from './remote-select/select-adapter';
+import Button from 'element-ui/packages/button';
 import Option from 'element-ui/packages/select/src/option.vue';
 import optionMixin from './remote-select/option-mixin';
 import cacheMixin from './remote-select/cache-mixin';
@@ -48,7 +52,7 @@ import requestMixin from './remote-select/request-mixin';
 export default {
   name: 'ElRemoteSelect',
   inheritAttrs: false,
-  components: { ElSelect: Select, ElOption: Option },
+  components: { ElSelect: Select, ElOption: Option, ElButton: Button },
   mixins: [optionMixin, cacheMixin, requestMixin],
   props: {
     value: {},
@@ -79,20 +83,23 @@ export default {
   data() {
     return {
       remoteOptions: [],
-      loading: false,
+      selectedOptions: [],
       error: false,
-      requestId: 0,
       requestController: null,
+      searched: false,
       lastQuery: '',
       resolveRequest: null,
-      pendingResolve: false,
-      resolveValues: [],
-      resolveError: false,
-      optionsNormalized: [],
-      optionsReady: false
+      failedResolveKeys: [],
+      optionsNormalized: []
     };
   },
   computed: {
+    resolveError() {
+      return this.failedResolveKeys.length > 0;
+    },
+    loading() {
+      return !!(this.requestController || this.resolveRequest);
+    },
     forwardedListeners() {
       const listeners = { ...this.$listeners };
       delete listeners.input;
@@ -101,11 +108,7 @@ export default {
   },
   created() {
     if (this.remote) this.assertRemoteMethod();
-    if (this.cache) {
-      this.assertCacheKey();
-      this.subscribeCache();
-      this.resizeCache();
-    }
+    this.syncSelection(this.selectionState);
   },
   methods: {
     /** Forward v-model input from the wrapped el-select. */
@@ -123,7 +126,6 @@ export default {
   },
   beforeDestroy() {
     this.unsubscribeCache();
-    this.requestId++;
     this.abortRequest();
     this.cancelResolveRequest();
   }

@@ -1,5 +1,6 @@
-import { arrayFind, arrayFindIndex } from 'element-ui/src/utils/util';
+/* global Set */
 import cache from '../cache/index';
+import { valueIndex } from '../cache/cache-utils';
 import { createRequestController, isCanceled } from '../request';
 
 export default {
@@ -13,94 +14,71 @@ export default {
       }
     },
     /** Restore selected values from local options, cache, or resolveValue. */
-    restoreSelectedOptions() {
-      const missing = [];
-      const availableOptions = this.optionsNormalized.concat(this.remoteOptions);
-      this.selectedValues.forEach(value => {
-        const hasOption = this.hasSelectedOption(availableOptions, value);
-        const option = this.cache &&
-          cache.getOption(
-            this.cacheKey,
-            this.getValue(value),
-            this.valueKey
-          );
-        if (option && !hasOption) {
-          this.remoteOptions.push(option);
-          availableOptions.push(option);
-        }
-        if (!hasOption && !option) missing.push(value);
-      });
-      if (!missing.length) this.resolveError = false;
-      this.resolveDefaultOptions(missing);
-    },
-    /** Resolve missing bound values synchronously or asynchronously. */
-    resolveDefaultOptions(values) {
-      if (!this.resolveValue || !values || values.length === 0) return;
-      if (this.resolveRequest) {
-        this.pendingResolve = true;
+    restoreSelectedOptions(resolved) {
+      const missing = this.collectSelectedOptions(resolved);
+      if (!missing.length) {
+        this.cancelResolveRequest();
         return;
       }
-      const uniqueValues = values.filter((value, index) => {
-        return arrayFindIndex(
-          values,
-          item => this.sameValue(item, value)
-        ) === index;
-      });
+      if (!this.resolveValue || this.resolveRequest) return;
+      // An unrelated search or options change must not retry a failed id.
+      const failed = new Set(this.failedResolveKeys);
+      const pending = missing.filter(value => !failed.has(valueIndex(value, this.valueKey)));
+      if (pending.length) return this.resolveDefaultOptions(pending);
+    },
+    reportResolveFailure(error, missing) {
+      const keys = missing.map(value => valueIndex(value, this.valueKey));
+      this.failedResolveKeys = this.failedResolveKeys.concat(keys);
+      this.$emit('resolve-error', error, missing);
+    },
+    /** Resolve only values absent from the current selection and cache. */
+    resolveDefaultOptions(values) {
       const request = createRequestController();
+      request.skipCache = !this.cache;
       this.resolveRequest = request;
-      this.resolveValues = uniqueValues;
-      this.resolveError = false;
-      this.loading = true;
-      const context = {
-        cacheKey: this.cacheKey,
-        valueKey: this.valueKey,
-        signal: request.signal,
-        cancelToken: request.cancelToken
-      };
+      const requested = new Set(values.map(value => valueIndex(value, this.valueKey)));
+      const stillMissing = missing => missing.filter(value => requested.has(valueIndex(value, this.valueKey)));
+      const context = this.requestContext(request);
       return this.invokeMethod(
         this.resolveValue,
-        [uniqueValues, context],
+        [values, context],
         result => {
-          if (this.resolveRequest !== request) return [];
+          if (this.resolveRequest !== request) return;
           const options = this.normalizeOptions(result, 'resolveValue');
-          options.forEach(option => {
-            if (this.cache) {
-              cache.setOption(
-                this.cacheKey,
-                option,
-                this.valueKey,
-                this.getCacheOptionSize()
-              );
-            }
-            if (
-              arrayFind(
-                this.selectedValues,
-                value => this.sameValue(value, option.value)
-              )
-            ) {
-              this.remoteOptions.push(option);
-            }
-          });
-          this.$emit('resolve-success', uniqueValues, options);
-          return options;
+          const missing = this.collectSelectedOptions(options);
+          if (this.cache && !request.skipCache && options.length) {
+            const valid = request.invalidOptions
+              ? options.filter(option => !request.invalidOptions.has(valueIndex(option.value, this.valueKey)))
+              : options;
+            if (valid.length) this.writeCache('setOptions', valid, this.valueKey, this.getCacheOptionSize());
+          }
+          if (this.resolveRequest !== request) return;
+          const unresolved = stillMissing(missing);
+          if (unresolved.length) {
+            const error = new Error('[ElRemoteSelect] resolveValue did not return all requested values');
+            error.code = 'INCOMPLETE_RESOLUTION';
+            this.reportResolveFailure(error, unresolved);
+          } else {
+            this.$emit('resolve-success', values, options);
+          }
         },
         error => {
-          if (!this.isCanceled(error)) {
-            if (this.resolveRequest === request) this.resolveError = true;
-            this.$emit('resolve-error', error, uniqueValues);
-          }
+          if (this.resolveRequest !== request || this.isCanceled(error)) return;
+          const missing = this.collectSelectedOptions();
+          const unresolved = stillMissing(missing);
+          if (unresolved.length) this.reportResolveFailure(error, unresolved);
         },
         () => {
-          if (this.resolveRequest === request) {
-            this.resolveRequest = null;
-            this.updateLoading();
-            if (this.pendingResolve) {
-              this.pendingResolve = false;
-              this.restoreSelectedOptions();
-            }
-          }
+          if (this.resolveRequest === request) this.resolveRequest = null;
         }
       );
+    },
+    resetSearch() {
+      this.abortRequest();
+      this.lastQuery = '';
+      this.searched = false;
+      this.remoteOptions = [];
+      this.error = false;
     },
     /** Cancel the active keyword request. */
     abortRequest() {
@@ -114,15 +92,18 @@ export default {
       if (!this.resolveRequest) return;
       this.resolveRequest.cancel('remote-select resolve cancelled');
       this.resolveRequest = null;
-      this.updateLoading();
     },
     /** Public resolve cancellation alias. */
     cancelResolve() { this.cancelResolveRequest(); },
     /** Return whether an error is an expected cancellation. */
     isCanceled(error) { return isCanceled(error); },
-    /** Recompute loading from all active requests. */
-    updateLoading() {
-      this.loading = !!(this.requestController || this.resolveRequest);
+    requestContext(request) {
+      return {
+        cacheKey: this.cacheKey,
+        valueKey: this.valueKey,
+        signal: request.signal,
+        cancelToken: request.cancelToken
+      };
     },
     /** Invoke a sync or Promise-returning method with uniform completion. */
     invokeMethod(method, args, onSuccess, onError, onComplete) {
@@ -152,75 +133,62 @@ export default {
       }
       onComplete();
     },
-    /** Normalize a select query and delegate to el-select's debounced callback. */
+    /** Receive the debounced query from el-select. */
     handleRemoteMethod(query) {
-      const normalizedQuery = query == null ? '' : String(query);
-      this.lastQuery = normalizedQuery;
-      return this.search(normalizedQuery);
+      return this.search(query);
     },
     /** Search remotely or from query cache. */
     search(query) {
+      if (this._isBeingDestroyed || this._isDestroyed) return;
       this.assertRemoteMethod();
       query = query == null ? '' : String(query);
       this.lastQuery = query;
-      const id = ++this.requestId;
       const canCacheQuery = this.cache && (query !== '' || this.cacheEmptyQuery);
-      if (query.length < this.minQueryLength) {
-        this.abortRequest();
-        this.remoteOptions = [];
-        this.error = false;
-        this.updateLoading();
-        return;
-      }
       this.abortRequest();
+      this.error = false;
+      this.remoteOptions = [];
+      this.searched = query.length >= this.minQueryLength;
+      if (!this.searched) return;
       const cached = canCacheQuery
         ? cache.get(this.cacheKey, query, this.getCacheTtl())
         : undefined;
       if (cached) {
-        this.remoteOptions = cached.slice();
-        this.error = false;
-        this.updateLoading();
-        this.restoreSelectedOptions();
+        this.remoteOptions = cached;
+        this.restoreSelectedOptions(cached);
         this.$emit('cache-hit', query, cached);
         return;
       }
-      this.loading = true;
-      this.error = false;
-      this.remoteOptions = [];
       const request = createRequestController();
       this.requestController = request;
-      const context = {
-        cacheKey: this.cacheKey,
-        valueKey: this.valueKey,
-        signal: request.signal,
-        cancelToken: request.cancelToken
-      };
+      const context = this.requestContext(request);
       return this.invokeMethod(this.remoteMethod, [query, context], result => {
-        if (id !== this.requestId) return;
+        if (this.requestController !== request) return;
         const options = this.normalizeOptions(result, 'remoteMethod');
         this.remoteOptions = options;
-        if (canCacheQuery) {
-          cache.set(
-            this.cacheKey,
+        // Never cache a partial query after an individual option was invalidated.
+        const invalid = request.invalidOptions &&
+          options.some(option => request.invalidOptions.has(valueIndex(option.value, this.valueKey)));
+        if (canCacheQuery && this.cache && !request.skipCache && !invalid) {
+          this.writeCache(
+            'set',
             query,
             options,
             this.getCacheSize(),
             this.valueKey
           );
         }
-        this.restoreSelectedOptions();
+        this.restoreSelectedOptions(options);
         this.$emit('success', query, options);
       }, requestError => {
-        if (id !== this.requestId || this.isCanceled(requestError)) return;
+        if (this.requestController !== request || this.isCanceled(requestError)) return;
         this.remoteOptions = [];
         this.restoreSelectedOptions();
         this.error = true;
         this.$emit('remote-error', requestError, query);
         this.$emit('error', requestError, query);
       }, () => {
-        if (id === this.requestId) {
+        if (this.requestController === request) {
           this.requestController = null;
-          this.updateLoading();
         }
       });
     },
@@ -232,9 +200,9 @@ export default {
     },
     /** Retry the last failed resolveValue call. */
     retryResolve() {
-      if (this.resolveValues.length) {
-        return this.resolveDefaultOptions(this.resolveValues);
-      }
+      if (this.resolveRequest) return;
+      this.failedResolveKeys = [];
+      return this.restoreSelectedOptions();
     }
   }
 };

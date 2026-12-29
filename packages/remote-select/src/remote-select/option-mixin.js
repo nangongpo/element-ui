@@ -1,11 +1,30 @@
-import {
-  arrayFind,
-  getValueByPath,
-  looseEqual
-} from 'element-ui/src/utils/util';
+/* global Map, Set */
+import { valueIndex } from '../cache/cache-utils';
+
+function indexOptions(options, valueKey) {
+  const index = new Map();
+  options.forEach(option => {
+    const key = valueIndex(option.value, valueKey);
+    if (key !== undefined && !index.has(key)) index.set(key, option);
+  });
+  return index;
+}
 
 export default {
   computed: {
+    // Vue tracks the shallow fields read during normalization and the valueKey
+    // path. Nested slot data stays reactive without traversing its whole tree.
+    localOptionState() {
+      try {
+        const options = this.normalizeOptions(this.options, 'options');
+        return { options, byKey: indexOptions(options, this.valueKey), valueKey: this.valueKey };
+      } catch (error) {
+        return { options: [], byKey: new Map(), error };
+      }
+    },
+    remoteOptionIndex() {
+      return indexOptions(this.remoteOptions, this.valueKey);
+    },
     selectedValues() {
       const values = this.multiple
         ? (Array.isArray(this.value) ? this.value : [])
@@ -15,50 +34,48 @@ export default {
       });
     },
     renderedOptions() {
-      const options = (this.remote
-        ? this.remoteOptions
-        : this.optionsNormalized.concat(this.remoteOptions)
-      ).map(option => ({ ...option }));
-      const availableOptions = this.remoteOptions.concat(this.optionsNormalized);
-
-      this.selectedValues.forEach(value => {
-        if (arrayFind(options, option => this.sameValue(option.value, value))) {
-          return;
-        }
-        const selectedOption = arrayFind(
-          availableOptions,
-          option => this.sameValue(option.value, value)
-        );
-        if (selectedOption) options.push({ ...selectedOption });
-      });
-
-      return options.filter(option => option && option.value !== undefined);
+      if (this.remote) return this.remoteOptions;
+      const options = this.optionsNormalized;
+      if (!this.selectedOptions.length) return options;
+      const present = this.localOptionState.byKey;
+      return options.concat(this.selectedOptions.filter(option =>
+        !present.has(valueIndex(option.value, this.valueKey))
+      ));
     }
   },
   methods: {
-    /** Return the value used by el-select for an option. */
-    getOptionValue(option) {
-      return option ? this.getValue(option.value) : undefined;
-    },
-
-    /** Extract a primitive or valueKey field from a bound value. */
-    getValue(value) {
-      return value && typeof value === 'object'
-        ? getValueByPath(value, this.valueKey)
-        : value;
-    },
-
-    /** Compare values using the active valueKey without matching missing object fields. */
-    sameValue(a, b) {
-      const left = this.getValue(a);
-      const right = this.getValue(b);
-      const hasObjectValue = (
-        a && typeof a === 'object' || b && typeof b === 'object'
-      );
-      if (hasObjectValue && (left === undefined || right === undefined)) {
-        return false;
+    /** Keep one display option per selected value, preserving the binding order. */
+    collectSelectedOptions(resolved = []) {
+      const selected = [];
+      const missing = [];
+      const seen = new Set();
+      if (this.selectedValues.length) {
+        const local = this.localOptionState.byKey;
+        const remote = this.remoteOptionIndex;
+        let updates;
+        if (resolved === this.optionsNormalized) updates = local;
+        else if (resolved === this.remoteOptions) updates = remote;
+        else updates = indexOptions(resolved, this.valueKey);
+        const retained = indexOptions(this.selectedOptions, this.valueKey);
+        this.selectedValues.forEach(value => {
+          const key = valueIndex(value, this.valueKey);
+          if (key === undefined || seen.has(key)) return;
+          seen.add(key);
+          const option = updates.get(key) || retained.get(key) ||
+            local.get(key) || remote.get(key) || this.getCachedOption(value);
+          if (option) selected.push(option);
+          else missing.push(value);
+        });
       }
-      return looseEqual(left, right);
+      if (selected.length !== this.selectedOptions.length ||
+          selected.some((option, i) => option !== this.selectedOptions[i])) {
+        this.selectedOptions = selected;
+      }
+      if (this.failedResolveKeys.length) {
+        const absent = new Set(missing.map(value => valueIndex(value, this.valueKey)));
+        this.failedResolveKeys = this.failedResolveKeys.filter(key => absent.has(key));
+      }
+      return missing;
     },
 
     /** Normalize options synchronously and throw for invalid entries. */
@@ -79,12 +96,7 @@ export default {
 
     /** Build a stable Vue key for an option row. */
     optionKey(option, index) {
-      return `${this.cacheKey}-${index}-${String(this.getOptionValue(option))}`;
-    },
-
-    /** Return whether a selected value is present in an option list. */
-    hasSelectedOption(options, value) {
-      return !!arrayFind(options, option => this.sameValue(option.value, value));
+      return `${this.cacheKey}-${index}-${valueIndex(option.value, this.valueKey)}`;
     }
   }
 };

@@ -2,47 +2,9 @@
 
 import { clone, queryEntry, optionEntry } from './cache-entry';
 import { valueIndex, normalizeQuery, expired, capacity } from './cache-utils';
-import { read, write, remove } from './cache-storage';
-import { notify, subscribe } from './cache-notifier';
+import { notify, subscribe, invalidateWrites } from './cache-notifier';
 
-export function createStore(namespace) {
-  const store = { queries: new Map(), options: new Map(), listeners: new Set() };
-  const snapshot = read(namespace) || {};
-  const queries = Array.isArray(snapshot.queries) ? snapshot.queries : [];
-  const options = Array.isArray(snapshot.options) ? snapshot.options : [];
-
-  queries.forEach(item => {
-    if (!item || !item[1] || typeof item[1] !== 'object') return;
-    const entry = item[1];
-    store.queries.set(normalizeQuery(item[0]), {
-      ...entry,
-      value: Array.isArray(entry.value) ? entry.value : [],
-      optionKeys: Array.isArray(entry.optionKeys) ? entry.optionKeys : [],
-      createdAt: Number(entry.createdAt) || Date.now()
-    });
-  });
-
-  options.forEach(item => {
-    if (item && item[1] && item[1].option) {
-      const entry = item[1];
-      entry.queryKeys = new Set(Array.isArray(entry.queryKeys) ? entry.queryKeys : []);
-      store.options.set(String(item[0]), entry);
-    }
-  });
-  return store;
-}
-
-export function persist(namespace, store) {
-  return write(namespace, {
-    queries: Array.from(store.queries.entries()),
-    options: Array.from(store.options.entries()).map(item => [
-      item[0],
-      { ...item[1], queryKeys: Array.from(item[1].queryKeys) }
-    ])
-  });
-}
-
-export function release(store, entry, query) {
+function release(store, entry, query) {
   (entry.optionKeys || []).forEach(index => {
     const option = store.options.get(index);
     if (!option) return;
@@ -51,7 +13,7 @@ export function release(store, entry, query) {
   });
 }
 
-export function enforceQueries(store, limit) {
+function enforceQueries(store, limit) {
   let changed = false;
   const maxSize = capacity(limit, 20);
   while (store.queries.size > maxSize) {
@@ -64,79 +26,25 @@ export function enforceQueries(store, limit) {
   return changed;
 }
 
-export function enforceOptions(store, limit) {
-  const maxSize = capacity(limit, 20);
-  let standaloneCount = 0;
-  store.options.forEach(entry => {
-    if (entry.standalone) standaloneCount++;
-  });
-
-  let changed = false;
-  while (standaloneCount > maxSize) {
-    let oldestKey;
-    let oldestUsedAt = Infinity;
-    store.options.forEach((entry, key) => {
-      if (
-        entry.standalone &&
-        entry.queryKeys.size === 0 &&
-        entry.standaloneUsedAt < oldestUsedAt
-      ) {
-        oldestKey = key;
-        oldestUsedAt = entry.standaloneUsedAt;
-      }
-    });
-    if (oldestKey === undefined) break;
-    store.options.delete(oldestKey);
-    standaloneCount--;
-    changed = true;
-  }
-  return changed;
-}
-
-export function evictOldestQuery(store) {
-  const oldest = store.queries.entries().next().value;
-  if (!oldest) return false;
-  store.queries.delete(oldest[0]);
-  release(store, oldest[1], oldest[0]);
-  return true;
-}
-
-export function evictOldestOption(store) {
-  let oldestKey;
-  let oldestUsedAt = Infinity;
+function enforceOptions(store, limit) {
+  let count = 0;
+  const candidates = [];
   store.options.forEach((entry, key) => {
-    if (
-      entry.standalone &&
-      entry.queryKeys.size === 0 &&
-      entry.standaloneUsedAt < oldestUsedAt
-    ) {
-      oldestKey = key;
-      oldestUsedAt = entry.standaloneUsedAt;
-    }
+    if (!entry.standalone) return;
+    count++;
+    if (!entry.queryKeys.size) candidates.push([key, entry.standaloneUsedAt]);
   });
-  if (oldestKey === undefined) return false;
-  store.options.delete(oldestKey);
+  if (count <= limit || !candidates.length) return false;
+  candidates.sort((a, b) => a[1] - b[1]);
+  candidates.slice(0, count - limit).forEach(([key]) => store.options.delete(key));
   return true;
 }
 
 export class CacheStore {
-  constructor(namespace) {
-    this.namespace = namespace;
-    this.store = createStore(namespace);
+  constructor() {
+    this.store = { queries: new Map(), options: new Map(), listeners: new Map() };
     this.sequence = 0;
-  }
-
-  save() {
-    let result = persist(this.namespace, this.store);
-    if (result.success || result.reason !== 'quota-exceeded') return result;
-
-    while (result.reason === 'quota-exceeded') {
-      const evicted = evictOldestQuery(this.store) ||
-        evictOldestOption(this.store);
-      if (!evicted) break;
-      result = persist(this.namespace, this.store);
-    }
-    return result;
+    this.optionLimit = 20;
   }
 
   get(query, ttl, touch) {
@@ -146,7 +54,7 @@ export class CacheStore {
     if (expired(entry, ttl)) {
       this.store.queries.delete(key);
       release(this.store, entry, key);
-      this.save();
+      enforceOptions(this.store, this.optionLimit);
       notify(this.store, { type: 'expire', query: key });
       return undefined;
     }
@@ -157,123 +65,160 @@ export class CacheStore {
     return (entry.value || []).map(clone);
   }
 
-  setQuery(query, options, maxSize, valueKey) {
-    const key = normalizeQuery(query);
-    const old = this.store.queries.get(key);
-    if (old) release(this.store, old, key);
-    const entry = queryEntry(options);
-    this.store.queries.set(key, entry);
+  indexQuery(key, entry, valueKey) {
+    entry.optionKeys = [];
     entry.value.forEach(option => {
       const index = valueIndex(option.value, valueKey);
-      let record = this.store.options.get(index);
-      if (!record) record = optionEntry(option, 0);
-      record.option = clone(option);
+      if (index === undefined) return;
+      // The query already owns a private clone. Index updates replace this reference.
+      const record = this.store.options.get(index) || optionEntry(option);
+      record.option = option;
       record.queryKeys.add(key);
       this.store.options.set(index, record);
       entry.optionKeys.push(index);
     });
-    enforceQueries(this.store, maxSize);
-    this.save();
-    notify(this.store, { type: 'set', query: key });
   }
 
-  setOption(option, valueKey, maxSize) {
-    const index = valueIndex(option.value, valueKey);
-    let record = this.store.options.get(index);
-    if (!record) record = optionEntry(option, ++this.sequence);
-    record.option = clone(option);
-    record.standalone = true;
-    record.standaloneUsedAt = ++this.sequence;
-    this.store.options.set(index, record);
-    enforceOptions(this.store, maxSize);
-    this.save();
-    notify(this.store, { type: 'option-set', value: index });
+  // Update each related query once, preserving its order, duplicates, TTL and LRU.
+  syncQueries(keys, valueKey, sourceQuery) {
+    const affected = new Set();
+    const updates = new Map();
+    keys.forEach(key => {
+      const record = this.store.options.get(key);
+      if (!record) return;
+      record.queryKeys.forEach(query => {
+        if (query !== sourceQuery) affected.add(query);
+      });
+      updates.set(key, record.option);
+    });
+    affected.forEach(query => {
+      const entry = this.store.queries.get(query);
+      entry.value = entry.value.map(option => {
+        const update = updates.get(valueIndex(option.value, valueKey));
+        if (!update) return option;
+        // Query-specific fields may differ even for duplicate values.
+        const updated = { ...option, label: update.label };
+        if (update.disabled !== undefined) updated.disabled = update.disabled;
+        return updated;
+      });
+    });
+  }
+
+  setQuery(query, options, maxSize, valueKey) {
+    const key = normalizeQuery(query);
+    const old = this.store.queries.get(key);
+    if (old) {
+      this.store.queries.delete(key);
+      release(this.store, old, key);
+    }
+    const entry = queryEntry(options);
+    this.store.queries.set(key, entry);
+    this.indexQuery(key, entry, valueKey);
+    const evicted = enforceQueries(this.store, maxSize);
+    if (old || evicted) enforceOptions(this.store, this.optionLimit);
+    this.syncQueries(entry.optionKeys, valueKey, key);
+    notify(this.store, { type: 'set', query: key }, entry.optionKeys);
+  }
+
+  setOptions(options, valueKey, maxSize) {
+    const keys = [];
+    options.forEach(option => {
+      const index = valueIndex(option.value, valueKey);
+      if (index === undefined) return;
+      const record = this.store.options.get(index) || optionEntry(option);
+      record.option = clone(option);
+      record.standalone = true;
+      record.standaloneUsedAt = ++this.sequence;
+      this.store.options.set(index, record);
+      keys.push(index);
+    });
+    if (!keys.length) return;
+    this.syncQueries(keys, valueKey);
+    this.optionLimit = capacity(maxSize, 20);
+    enforceOptions(this.store, this.optionLimit);
+    notify(this.store, keys.length === 1
+      ? { type: 'option-set', value: keys[0] }
+      : { type: 'option-set', values: keys }, keys);
   }
 
   option(value, valueKey) {
     const record = this.store.options.get(valueIndex(value, valueKey));
+    if (record && record.standalone) record.standaloneUsedAt = ++this.sequence;
     return record && clone(record.option);
   }
 
   updateOptions(options, valueKey) {
-    let changed = false;
+    const keys = [];
     options.forEach(option => {
-      const record = this.store.options.get(valueIndex(option.value, valueKey));
+      const key = valueIndex(option.value, valueKey);
+      const record = this.store.options.get(key);
       if (!record) return;
       record.option = clone(option);
-      changed = true;
+      keys.push(key);
     });
-    if (changed) {
-      this.save();
-      notify(this.store, { type: 'options-update' });
-    }
+    if (!keys.length) return;
+    this.syncQueries(keys, valueKey);
+    notify(this.store, { type: 'options-update' }, keys);
   }
 
   reindex(valueKey) {
-    const records = Array.from(this.store.options.values());
+    const standalone = Array.from(this.store.options.values()).filter(record => record.standalone);
     this.store.options.clear();
-    records.forEach(record => {
+    // A previous index may have collapsed distinct values into a single record.
+    this.store.queries.forEach((entry, key) => this.indexQuery(key, entry, valueKey));
+    standalone.forEach(record => {
       const index = valueIndex(record.option.value, valueKey);
+      if (index === undefined) return;
       const previous = this.store.options.get(index);
-      if (!previous) {
-        this.store.options.set(index, record);
-        return;
-      }
-      previous.queryKeys = new Set([...previous.queryKeys, ...record.queryKeys]);
-      previous.standalone = previous.standalone || record.standalone;
-      previous.standaloneUsedAt = Math.max(
-        previous.standaloneUsedAt,
-        record.standaloneUsedAt
-      );
+      if (previous && previous.standaloneUsedAt > record.standaloneUsedAt) return;
+      record.queryKeys = previous ? previous.queryKeys : new Set();
+      this.store.options.set(index, record);
     });
-    this.store.queries.forEach(entry => {
-      entry.optionKeys = (entry.value || []).map(option => {
-        return valueIndex(option.value, valueKey);
-      });
-    });
-    this.save();
+    enforceOptions(this.store, this.optionLimit);
     notify(this.store, { type: 'reindex' });
   }
 
-  subscribe(listener) {
-    return subscribe(this.store, listener);
+  subscribe(listener, onInvalidate) {
+    return subscribe(this.store, listener, onInvalidate);
   }
 
   resize(querySize, optionSize) {
     const queryChanged = enforceQueries(this.store, querySize);
-    const optionChanged = enforceOptions(this.store, optionSize);
+    this.optionLimit = capacity(optionSize, 20);
+    const optionChanged = enforceOptions(this.store, this.optionLimit);
     if (queryChanged || optionChanged) {
-      this.save();
       notify(this.store, { type: 'resize' });
     }
   }
 
   clear() {
+    invalidateWrites(this.store, {});
     this.store.queries.clear();
     this.store.options.clear();
-    remove(this.namespace);
     notify(this.store, { type: 'clear' });
   }
 
   invalidate(query) {
     const key = normalizeQuery(query);
+    invalidateWrites(this.store, { query: key });
     const entry = this.store.queries.get(key);
     if (!entry) return false;
     this.store.queries.delete(key);
     release(this.store, entry, key);
-    this.save();
+    enforceOptions(this.store, this.optionLimit);
     notify(this.store, { type: 'invalidate', query: key });
     return true;
   }
 
   invalidateOption(value, valueKey) {
     const index = valueIndex(value, valueKey);
+    if (index === undefined) return false;
+    invalidateWrites(this.store, { option: index });
     if (!this.store.options.has(index)) return false;
     this.store.options.delete(index);
     this.store.queries.forEach(entry => {
       entry.optionKeys = (entry.optionKeys || []).filter(item => item !== index);
     });
-    this.save();
     notify(this.store, { type: 'option-invalidate', value: index });
     return true;
   }

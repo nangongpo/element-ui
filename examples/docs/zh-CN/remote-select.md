@@ -2,7 +2,7 @@
 
 基于 `el-select` 封装的选择器组件，默认按本地 `el-select` 工作，也可以通过 `remote` 开启远程关键词搜索，并按需启用缓存。
 
-组件负责选项规范化、请求状态、请求取消、竞态保护、默认值回显和缓存；输入框搜索防抖由内部 `el-select` 提供，接口参数组装和数据筛选逻辑由业务方法负责。
+组件负责选项规范化、请求状态、请求取消、竞态保护、默认值回显和缓存；输入框搜索沿用 `el-select` 的防抖延迟，接口参数组装和数据筛选逻辑由业务方法负责。
 
 ### 常规用法
 
@@ -22,16 +22,16 @@
 
 当绑定值已有选项时，直接通过 `options` 提供；当默认值只有 ID、没有 label 时，使用 `resolve-value` 根据值获取选项。`resolve-value` 不参与关键词搜索。
 
-解析结果会加入当前选项，并按 `cache-key` 和选项值写入缓存。单选和多选都建议让接口支持批量值查询。
+远程模式下，解析结果用于回显已选名称，不追加到搜索列表。开启缓存后，解析结果按 `cache-key` 和选项值缓存。单选和多选都建议让接口支持批量值查询。
 
-`options` 同时承担本地选项和默认选项职责，会在首次渲染时直接作为可见选项，不会触发请求。
+本地模式下，`options` 直接作为候选项。远程模式下，`options` 可用于默认值回显，下拉列表只显示搜索结果。
 
 :::demo remote-select/default-value
 :::
 
 ### 多选和对象值
 
-多选场景支持对象值，通过 `value-key` 判断选项是否相同。
+单选和多选都支持对象值。原地修改 `value-key` 指向的字段也会更新回显。绑定值和选项标识须保持类型一致，数字 `1` 与字符串 `"1"` 分别匹配。
 
 :::demo remote-select/multiple
 :::
@@ -43,7 +43,11 @@
 :::demo remote-select/cache
 :::
 
-缓存按 `cache-key` 隔离，并持久化在当前浏览器标签页的 `sessionStorage` 中。同一缓存键、同一关键词再次搜索时会直接使用缓存结果；默认值解析结果也会写入同一缓存键缓存。关闭标签页后缓存会被浏览器清除。
+启用缓存后，相同 `cache-key` 的组件共享内存缓存。再次搜索同一关键词时，命中有效缓存就直接显示结果，未命中或已过期则调用 `remote-method`。默认值回显时，只有本地选项和缓存中都找不到的值才会交给已配置的 `resolve-value` 解析。组件销毁后重新创建仍可复用缓存，刷新页面后缓存清空。
+
+仅共享已完成的结果。多个组件同时搜索且缓存未命中时，各自发起请求。若部门等筛选条件会改变结果，请同步更新 `cache-key`。组件会完整展示接口返回的选项，建议在 `remote-method` 中通过分页参数限制返回条数，避免一次渲染过多选项。
+
+更改选项名称后，关联查询缓存同步更新。清空缓存或失效某个关键词后，清理前发出的请求无法回填已失效的缓存。
 
 通过 `cache`、`cache-ttl` 和 `cache-size` 控制缓存；也可以通过实例方法清理和查看缓存：
 
@@ -64,12 +68,14 @@ this.$refs.citySelect.getCacheList();
 
 ### 错误处理和重试
 
-`remote-method` 抛出同步异常时，组件显示错误状态和重试按钮；Promise rejected 的处理方式相同。点击“重试”后返回正常选项，点击“重置”可恢复到失败状态，方便反复测试。
+`remote-method` 抛出同步异常时，组件显示错误状态和重试按钮；Promise rejected 的处理方式相同。已有选中项时仍会显示错误提示，原选中值保持不变。点击“重试”后返回正常选项，点击“重置”可恢复到失败状态，方便反复测试。
 
 :::demo remote-select/error
 :::
 
 关键词搜索失败触发 `error` 事件，默认值解析失败触发 `resolve-error` 事件。两类错误分别通过 `retry()` 和 `retryResolve()` 重试。
+
+例如，解析 `[1, 2, 3]` 时只返回了 1 和 3，组件会保留这两项的名称和全部绑定值，触发 `resolve-error(error, [2])`，此时 `error.code` 为 `INCOMPLETE_RESOLUTION`。点击重试只请求仍未解析的值。后续选项或缓存补齐缺失值，或用户取消选中缺失值后，提示自动消失。
 
 ### Remote Select Attributes
 
@@ -87,8 +93,8 @@ this.$refs.citySelect.getCacheList();
 | cache | 是否启用缓存 | boolean | false |
 | cache-empty-query | 是否缓存空查询；默认为 `false`，开启后才会读写空查询结果 | boolean | false |
 | cache-ttl | 缓存有效期，单位毫秒，`0` 表示不过期 | number | 300000 |
-| cache-size | 每个缓存键最多缓存的总缓存记录数量，必须为正整数 | number | 20 |
-| min-query-length | 最小搜索长度 | number | 0 |
+| cache-size | 每个缓存键最多缓存的关键词数量，必须为正整数 | number | 20 |
+| min-query-length | 最小搜索长度。未达到时不请求，也不显示空状态 | number | 0 |
 | error-text | 搜索失败提示 | string | 加载失败 |
 | retry-text | 重试按钮文字 | string | 重试 |
 | resolve-error-text | 默认值解析失败提示 | string | 默认值加载失败 |
@@ -106,7 +112,7 @@ this.$refs.citySelect.getCacheList();
 | cache-hit | 命中关键词缓存 | query, options |
 | error | 关键词搜索失败 | error, query |
 | resolve-success | 默认值解析成功 | values, options |
-| resolve-error | 默认值解析失败 | error, values |
+| resolve-error | 解析失败或结果不完整，values 为本次仍缺失的值 | error, values |
 | retry | 点击重试 | query |
 | cache-change | 当前 `cache-key` 的缓存发生变化 | change |
 

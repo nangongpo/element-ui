@@ -16,6 +16,7 @@ export function valueAt(value, valueKey) {
 /** Build an index key shared by all cache value lookups. */
 export function valueIndex(value, valueKey) {
   const resolved = valueAt(value, valueKey);
+  if (resolved === undefined) return undefined;
   if (resolved && typeof resolved === 'object') {
     try {
       return `object:${JSON.stringify(resolved)}`;
@@ -28,7 +29,7 @@ export function valueIndex(value, valueKey) {
 
 /** Validate a cache capacity. */
 export function capacity(value, fallback) {
-  return isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  return isFinite(value) && value > 0 && value % 1 === 0 ? value : fallback;
 }
 
 /** Test query-entry expiry. */
