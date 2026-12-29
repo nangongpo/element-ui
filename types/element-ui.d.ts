@@ -70,6 +70,7 @@ import { ElTimeSelect } from './time-select'
 import { ElTooltip } from './tooltip'
 import { ElTransfer } from './transfer'
 import { ElTree, TreeData } from './tree'
+import { ElTreeV2 } from './tree-v2'
 import { ElUpload } from './upload'
 import { ElLink } from './link'
 import { ElDivider } from './divider'
@@ -325,6 +326,9 @@ export class Transfer extends ElTransfer {}
 
 /** Tree Component */
 export class Tree<K = any, D = TreeData> extends ElTree<K, D> {}
+
+/** Virtualized Tree V2 Component */
+export class TreeV2<T = any> extends ElTreeV2<T> {}
 
 /** Upload Component */
 export class Upload extends ElUpload {}

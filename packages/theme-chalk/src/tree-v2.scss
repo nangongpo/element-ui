@@ -1,0 +1,3 @@
+// Tree V2 reuses the Tree node structure and its visual states. Keep a
+// standalone stylesheet so importing tree-v2.css is sufficient on its own.
+@import "./tree.scss";

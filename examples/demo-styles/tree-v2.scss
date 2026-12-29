@@ -1,0 +1,27 @@
+.tree-v2-demo {
+  max-width: 600px;
+}
+
+.tree-v2-demo__prefix {
+  color: #409eff;
+  margin-right: 10px;
+
+  &.is-leaf {
+    color: #67c23a;
+  }
+}
+
+.tree-v2-demo .is-special-node .el-tree-node__label {
+  color: #626aef;
+  font-weight: 600;
+}
+
+.tree-v2-demo__state-icon {
+  width: 18px;
+  margin-right: 4px;
+  color: #e6a23c;
+}
+
+.tree-v2-demo .el-input {
+  margin-bottom: 12px;
+}

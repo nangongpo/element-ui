@@ -178,6 +178,10 @@
               "title": "Tree 树形控件"
             },
             {
+              "path": "/tree-v2",
+              "title": "TreeV2 虚拟化树"
+            },
+            {
               "path": "/pagination",
               "title": "Pagination 分页"
             },
@@ -502,6 +506,10 @@
             {
               "path": "/tree",
               "title": "Tree"
+            },
+            {
+              "path": "/tree-v2",
+              "title": "TreeV2"
             },
             {
               "path": "/pagination",
@@ -830,6 +838,10 @@
               "title": "Tree"
             },
             {
+              "path": "/tree-v2",
+              "title": "TreeV2"
+            },
+            {
               "path": "/pagination",
               "title": "Pagination"
             },
@@ -1154,6 +1166,10 @@
             {
               "path": "/tree",
               "title": "Tree"
+            },
+            {
+              "path": "/tree-v2",
+              "title": "TreeV2"
             },
             {
               "path": "/pagination",

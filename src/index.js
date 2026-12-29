@@ -44,6 +44,7 @@ import Tabs from '../packages/tabs/index.js';
 import TabPane from '../packages/tab-pane/index.js';
 import Tag from '../packages/tag/index.js';
 import Tree from '../packages/tree/index.js';
+import TreeV2 from '../packages/tree-v2/index.js';
 import Alert from '../packages/alert/index.js';
 import Notification from '../packages/notification/index.js';
 import Slider from '../packages/slider/index.js';
@@ -141,6 +142,7 @@ const components = [
   TabPane,
   Tag,
   Tree,
+  TreeV2,
   Alert,
   Slider,
   Icon,
@@ -276,6 +278,7 @@ export default {
   TabPane,
   Tag,
   Tree,
+  TreeV2,
   Alert,
   Notification,
   Slider,
@@ -378,6 +381,7 @@ export {
   TabPane,
   Tag,
   Tree,
+  TreeV2,
   Alert,
   Notification,
   Slider,
